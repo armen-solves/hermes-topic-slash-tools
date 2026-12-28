@@ -72,6 +72,8 @@ Also accepts `command="skill", args="<skill-name> ..."`.
 3. **Run `/plan`, `/review`, `/goal`, or `/loop` programmatically:** Let your agent start a standing `/goal`, trigger an independent `/review`, or rename an idle chat with `/title`.
 4. **Invoke manual-only skills on demand:** Call skills marked `disable-model-invocation: true` by name through `run_slash` without bloating every turn's prompt.
 
+These are only the setups I tested so far, and the possibilities are endless. Have fun, try your own workflows, and share what you build in an issue or by email so we can learn from and help each other.
+
 ## Quickstart (60 seconds)
 
 Or hand this to your agent:
