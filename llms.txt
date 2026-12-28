@@ -1,0 +1,40 @@
+# hermes-topic-slash-tools
+
+> Plugin for Nous Research's Hermes Agent (`NousResearch/hermes-agent` v1.1.1+, not Meta's Hermes JavaScript engine). Provides two separate agent tools: `open_topic_chat` (Codex-style visible sidebar chat creation, continuation via `session_id`, and automatic `report_back`) and `run_slash` (12 proven gateway slash commands plus dynamic live skill slash commands). Zero core edits.
+
+## Install
+- Command: `hermes plugins install armen-solves/hermes-topic-slash-tools --enable` (`--enable` already adds `topic-slash-tools` to `plugins.enabled`).
+- Manual path: `~/.hermes/plugins/topic-slash-tools/` (add `topic-slash-tools` under `plugins.enabled` if cloning manually).
+- Restart: `hermes gateway restart` (or `systemctl --user restart hermes-gateway.service` on Linux systemd).
+
+## Tools Registered (toolset: `topic_slash`)
+1. `open_topic_chat(prompt, title="", session_id="", wake_ai=True, notify=True, report_back=True)`:
+   - Without `session_id`: stages/commits/restores a receipt-backed `source="gui"` visible sidebar chat on the owner loop.
+   - With `session_id`: continues that existing local chat immediately.
+   - `wake_ai=True`: admits labelled `kanban-wake` turn (`delegated task from main agent, not the user`); if `report_back=True` and caller != target, spawns daemon watcher polling `state.db` read-only every 2s (300s max) and owner-loop pending admissions until idle, then wakes caller chat when finished.
+   - `wake_ai=False`: appends left-side `role="assistant"` bubble (0 AI turns) + optional AES-256-GCM sealed `reply` push via `<root>/plugin-data/hermes-mobile-push/pairing.json` and `<root>/plugins/hermes-mobile-app-connector/push/privacy.py`.
+2. `run_slash(command, args="", session_id=None)`:
+   - Allowed built-ins (12 + alias `ctx`):
+     - Mid-turn safe (5 + `ctx`): `status`, `context`, `ctx`, `goal`, `pause`, `deny`.
+     - Mid-turn control-only (1): `loop` (`status`, `pause`, `resume`, `stop`, `clear`, `cancel`, `off`, or bare `/loop` work mid-turn; starting a new `/loop` requires an idle target chat).
+     - Idle-target only (6): `title`, `reasoning`, `diff`, `plan`, `refine`, `review`.
+   - Dynamic live skills: resolves any live skill via `agent.skill_commands.get_interactive_skill_commands()` (also supports `command="skill", args="<name> ..."`).
+   - Directive execution: `send` directives (e.g. `/plan`, `/goal` kickoff) and cross-chat `skill` directives submit a turn into `target_sid` (`submitted: true`); same-chat `skill` returns prompt instructions inline (`submitted: false`).
+   - Hard-blocked (14): `approve`, `restart`, `new`, `reset`, `clear`, `undo`, `rewind`, `sethome`, `mute`, `discard`, `login`, `logout`, `exit`, `quit`.
+   - Grants `session:approve` capability strictly only for `deny`.
+   - Wraps all tool return values via `_as_text()` (`json.dumps`).
+
+## Key Constraints
+- Requires `plugins.isolation: in_process` (Hermes's default); incompatible with `plugins.isolation: host`.
+- `hermes-mobile-app-connector` is optional and only needed for push alerts when `wake_ai=False` and `notify=True` (respects `HERMES_HOME` and `profiles/<name>`).
+
+## Files
+- `__init__.py`: plugin entry point (`register(ctx)`), tool handlers, and `report_back` watcher.
+- `plugin.yaml`: Hermes plugin manifest (`requires_hermes: ">=1.1.1"`, `provides_tools: [open_topic_chat, run_slash]`).
+- `test_plugin.py`: standalone unit check (`python3 test_plugin.py`).
+- `README.md`: user documentation, screenshots, safety model, and FAQ.
+- `LICENSE`, `NOTICE`: MIT Licence and creator attribution (Armen B / armen-solves).
+
+## Security & Support
+- Static scan: passes Hermes built-in `scan_plugin()` (`safe`) and NVIDIA SkillSpector v2.12.0 (`--no-llm`, `0/100` SAFE, 0 findings). Third-party forks are unverified; MIT licence provides software AS-IS.
+- Maintenance: lean plugin for Nous Research's Hermes Agent v1.1.1+. Custom plugins or team automations: `armen.solves@gmail.com`.

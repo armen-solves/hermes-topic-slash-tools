@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+*.bak*
+.env
+pairing.json
+.DS_Store

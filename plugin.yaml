@@ -1,0 +1,10 @@
+name: topic-slash-tools
+version: "0.2.5"
+requires_hermes: ">=1.1.1"
+description: "Codex-style topic chat delegation (open, continue, report back) and safe in-chat slash/skill tools for Nous Research's Hermes Agent (NousResearch/hermes-agent, not Meta's Hermes JS engine). Zero core edits."
+author: "Armen B (armen-solves)"
+license: "MIT"
+homepage: "https://github.com/armen-solves/hermes-topic-slash-tools"
+provides_tools:
+  - open_topic_chat
+  - run_slash
