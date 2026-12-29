@@ -178,7 +178,7 @@ python3 test_plugin.py
 
 Bug reports, iOS test feedback, cleaner patterns, and pull requests are welcome. Feel free to fork this repo, open an issue with ideas, or point your AI coding tool at `llms.txt`.
 
-Also see the companion plugin: [hermes-local-chat-cron](https://github.com/armen-solves/hermes-local-chat-cron) (deliver cron jobs directly into local topic chats with deep-linked mobile push alerts).
+Also see: [hermes-local-chat-cron](https://github.com/armen-solves/hermes-local-chat-cron) (local topic chat cron delivery + phone alerts) and [visual-board-skill](https://github.com/armen-solves/visual-board-skill) (offline interactive HTML visual boards for AI agents).
 
 ## Maintenance & custom builds
 
