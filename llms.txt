@@ -8,10 +8,10 @@
 - Restart: `hermes gateway restart` (or `systemctl --user restart hermes-gateway.service` on Linux systemd).
 
 ## Tools Registered (toolset: `topic_slash`)
-1. `open_topic_chat(prompt, title="", session_id="", wake_ai=True, notify=True, report_back=True)`:
+1. `open_topic_chat(prompt, title="", session_id="", wake_ai=True, notify=True, report_back=True, show_header=False)`:
    - Without `session_id`: stages/commits/restores a receipt-backed `source="gui"` visible sidebar chat on the owner loop.
    - With `session_id`: continues that existing local chat immediately.
-   - `wake_ai=True`: admits labelled `kanban-wake` turn (`delegated task from main agent, not the user`); if `report_back=True` and caller != target, spawns daemon watcher polling `state.db` read-only every 2s (300s max) and owner-loop pending admissions until idle, then wakes caller chat when finished.
+   - `wake_ai=True`: admits a `kanban-wake` turn (rendered on the user side of the target chat) with `prompt` directly by default (`show_header=False`), or prepends the bracketed delegated-task label when `show_header=True`; if `report_back=True` and caller != target, spawns daemon watcher polling `state.db` read-only every 2s (300s max) and owner-loop pending admissions until idle, then wakes caller chat cleanly (or with the bracketed report-back header when `show_header=True`). Timeout notices still name the topic chat when `show_header=False`; `show_header=True` is recommended for concurrent chats or untrusted external summaries.
    - `wake_ai=False`: appends left-side `role="assistant"` bubble (0 AI turns) + optional AES-256-GCM sealed `reply` push via `<root>/plugin-data/hermes-mobile-push/pairing.json` and `<root>/plugins/hermes-mobile-app-connector/push/privacy.py`.
 2. `run_slash(command, args="", session_id=None)`:
    - Allowed built-ins (12 + alias `ctx`):
@@ -37,4 +37,5 @@
 
 ## Security & Support
 - Static scan: passes Hermes built-in `scan_plugin()` (`safe`) and NVIDIA SkillSpector v2.12.0 (`--no-llm`, `0/100` SAFE, 0 findings). Third-party forks are unverified; MIT licence provides software AS-IS.
+- Trust boundary: default `show_header=false` keeps delegated prompts and finished `report_back` replies headerless on the user side (only direct `caller == target` self-report is blocked, and multi-hop loops across different chats are not capped in code); set `show_header=true` for concurrent chats, untrusted web/email summaries, or multi-hop workflows.
 - Maintenance: lean plugin for Nous Research's Hermes Agent v1.1.1+. Custom plugins or team automations: `armen.solves@gmail.com`.

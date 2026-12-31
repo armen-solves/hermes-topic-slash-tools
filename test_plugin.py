@@ -1,9 +1,11 @@
-"""Self-check for topic-slash-tools v0.2.5 without mutating live chats."""
+"""Self-check for topic-slash-tools v0.2.6 without mutating live chats."""
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import email.message
 import importlib.util
+import io
 import json
 import pathlib
 import re
@@ -12,7 +14,9 @@ import sys
 import tempfile
 import threading
 import types
+import urllib.error
 import urllib.request
+import urllib.response
 from types import SimpleNamespace
 
 
@@ -80,8 +84,8 @@ with tempfile.TemporaryDirectory() as td:
         sent["body"] = json.loads(req.data.decode("utf-8"))
         return _Resp()
 
-    orig_urlopen = urllib.request.urlopen
-    urllib.request.urlopen = _fake_urlopen
+    orig_open = mod._NO_REDIRECT_OPENER.open
+    mod._NO_REDIRECT_OPENER.open = _fake_urlopen
     try:
         err = mod._send_push(profile_home, "local-1", "My Topic", "Hello phone")
         assert err is None, err
@@ -91,7 +95,83 @@ with tempfile.TemporaryDirectory() as td:
         assert sent["body"]["inner"]["hermes"]["profile"] == "work"
         assert sent["body"]["inner"]["thread_id"] == "local-1"
     finally:
-        urllib.request.urlopen = orig_urlopen
+        mod._NO_REDIRECT_OPENER.open = orig_open
+
+    # Redirect check: _NO_REDIRECT_OPENER refuses 301/302/303/307/308 without forwarding Authorization
+    for redir_code in (301, 302, 303, 307, 308):
+        handlers_for_code = [type(h).__name__ for h in mod._NO_REDIRECT_OPENER.handle_error["http"].get(redir_code, [])]
+        assert handlers_for_code == ["_NoRedirectHandler"], (redir_code, handlers_for_code)
+
+    redir_cfg = {"code": 302, "location": None}
+    stub_hits = []
+
+    class _StubHTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            stub_hits.append((req.get_method(), req.full_url, req.get_header("Authorization")))
+            hdrs = email.message.Message()
+            if redir_cfg["location"] is not None:
+                hdrs["Location"] = redir_cfg["location"]
+            fp = io.BytesIO(b"")
+            resp = urllib.response.addinfourl(fp, hdrs, req.full_url, redir_cfg["code"])
+            resp.msg = "Found"
+            return resp
+
+    test_opener = urllib.request.build_opener(_StubHTTPSHandler(), mod._NoRedirectHandler())
+    redirect_cases = [
+        (code, "https://other.example.test/capture")
+        for code in (301, 302, 303, 307, 308)
+    ] + [
+        (302, None),
+        (302, "http://[::1"),
+    ]
+    for code, location in redirect_cases:
+        redir_cfg["code"] = code
+        redir_cfg["location"] = location
+        stub_hits.clear()
+        req = urllib.request.Request(
+            "https://relay.example.test/notify",
+            data=b"{}",
+            headers={"Authorization": "Bearer TOKEN-test", "Content-Type": "application/json"},
+            method="POST",
+        )
+        raised = None
+        raised_msg = ""
+        fp_closed = None
+        try:
+            resp = test_opener.open(req, timeout=5)
+            resp.close()
+        except urllib.error.HTTPError as exc:
+            raised = exc.code
+            raised_msg = exc.msg
+            exc.close()
+            fp_closed = exc.fp.closed if exc.fp is not None else None
+        assert raised == code, (code, location, raised)
+        assert raised_msg.startswith("redirect blocked:"), (code, location, raised_msg)
+        assert fp_closed is True, (code, location, fp_closed)
+        assert len(stub_hits) == 1 and stub_hits[0][1] == "https://relay.example.test/notify", stub_hits
+
+        # Also exercise the live _NO_REDIRECT_OPENER error dispatch directly
+        hdrs = email.message.Message()
+        if location is not None:
+            hdrs["Location"] = location
+        direct_fp = io.BytesIO(b"")
+        try:
+            mod._NO_REDIRECT_OPENER.error("http", req, direct_fp, code, "Found", hdrs)
+            raise AssertionError("opener.error did not raise HTTPError")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == code and exc.msg.startswith("redirect blocked:")
+            exc.close()
+            assert direct_fp.closed is True
+
+    try:
+        mod._NoRedirectHandler().redirect_request(
+            urllib.request.Request("https://relay.example.test/notify"),
+            None, 302, "Found", {}, "https://other.example.test/capture",
+        )
+        raise AssertionError("redirect_request did not raise HTTPError")
+    except urllib.error.HTTPError as exc:
+        assert exc.code == 302 and exc.msg.startswith("redirect blocked:")
+        exc.close()
 
 
 # 2. _owner_subject delegates to gateway.owner_identity.host_owner_subject
@@ -107,12 +187,37 @@ assert mod._owner_subject() == "sid:S-1-5-21-test"
 with tempfile.TemporaryDirectory(prefix="hermes#50%test_") as td_uri:
     uri_home = pathlib.Path(td_uri)
     db_path = uri_home / "state.db"
-    with sqlite3.connect(db_path) as con:
+    with contextlib.closing(sqlite3.connect(db_path)) as con:
         con.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT)")
         con.execute("INSERT INTO messages (id, session_id, role, content) VALUES (7, 'local-u1', 'assistant', 'Final answer')")
+        con.commit()
     assert mod._last_assistant_id(uri_home, "local-u1") == 7
     assert mod._latest_assistant_reply(uri_home, "local-u1", 0) == (7, "Final answer")
     assert mod._latest_assistant_reply(uri_home, "local-u1", 7) == (0, "")
+
+# 3b. _last_assistant_id fails closed (None) on locked or invalid database file, and returns 0 when missing
+with tempfile.TemporaryDirectory() as td_lock:
+    lock_home = pathlib.Path(td_lock)
+    lock_db = lock_home / "state.db"
+    with contextlib.closing(sqlite3.connect(lock_db)) as con:
+        con.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT)")
+        con.execute("INSERT INTO messages (id, session_id, role, content) VALUES (42, 'local-existing', 'assistant', 'OLD STALE ANSWER')")
+        con.commit()
+    with contextlib.closing(sqlite3.connect(lock_db, isolation_level=None, timeout=5)) as locker:
+        locker.execute("BEGIN EXCLUSIVE")
+        try:
+            assert mod._last_assistant_id(lock_home, "local-existing") is None
+        finally:
+            locker.execute("ROLLBACK")
+
+with tempfile.TemporaryDirectory() as td_bad:
+    bad_home = pathlib.Path(td_bad)
+    (bad_home / "state.db").write_bytes(b"not a valid sqlite database")
+    assert mod._last_assistant_id(bad_home, "local-existing") is None
+
+with tempfile.TemporaryDirectory() as td_empty:
+    empty_home = pathlib.Path(td_empty)
+    assert mod._last_assistant_id(empty_home, "local-new") == 0
 
 
 # 4. Owner-loop tests: _create_chat_row, _is_session_idle (queued vs idle + fail-closed), _handle_run_slash
@@ -426,6 +531,205 @@ try:
         )
         assert "error" in r_h2d_append and "db error" in r_h2d_append["error"], r_h2d_append
         assert push_calls == [], push_calls
+        pers_asm.open_persistence = orig_open_pers
+
+        # 4f. v0.2.6 show_header toggle (default False, string "false", True) for wake_text and report_back
+        captured_wakes = []
+        captured_rb = []
+        orig_spawn_rb = mod._spawn_report_back
+
+        async def _capture_wake(home, chat_id, text):
+            captured_wakes.append((chat_id, text))
+            return None
+
+        mod._wake_chat = _capture_wake
+        mod._spawn_report_back = lambda home, t_sid, p_sid, ttl, after_id, lp, timeout_s=300, show_header=False: captured_rb.append(
+            (t_sid, p_sid, ttl, show_header)
+        )
+        try:
+            # Default show_header=False on create
+            r_clean_new = mod._handle_open_topic_chat(
+                {"title": "Clean Chat", "prompt": "You are an elite engineer."},
+                session_id="local-caller",
+            )
+            assert r_clean_new["ok"] is True and r_clean_new["show_header"] is False
+            assert captured_wakes[-1] == ("local-created1", "You are an elite engineer.")
+            assert captured_rb[-1] == ("local-created1", "local-caller", "Clean Chat", False)
+
+            # Explicit string "false" on continue
+            r_clean_cont = mod._handle_open_topic_chat(
+                {"session_id": "local-existing", "prompt": "Next step only.", "show_header": "false"},
+                session_id="local-caller",
+            )
+            assert r_clean_cont["ok"] is True and r_clean_cont["show_header"] is False
+            assert captured_wakes[-1] == ("local-existing", "Next step only.")
+            assert captured_rb[-1][3] is False
+
+            # Explicit show_header=True on create
+            r_hdr_new = mod._handle_open_topic_chat(
+                {"title": "Audit Chat", "prompt": "Check logs.", "show_header": True},
+                session_id="local-caller",
+            )
+            assert r_hdr_new["ok"] is True and r_hdr_new["show_header"] is True
+            assert captured_wakes[-1][1].startswith('[New topic chat "Audit Chat" (from local-caller) -- delegated task from main agent, not the user.]\n\nCheck logs.')
+            assert captured_rb[-1] == ("local-created1", "local-caller", "Audit Chat", True)
+
+            # Explicit show_header=True on continue
+            r_hdr_cont = mod._handle_open_topic_chat(
+                {"session_id": "local-existing", "prompt": "Continue work.", "show_header": "true"},
+                session_id="local-caller",
+            )
+            assert r_hdr_cont["ok"] is True and r_hdr_cont["show_header"] is True
+            assert captured_wakes[-1][1].startswith("[Continued topic chat (from local-caller) -- delegated task from main agent, not the user.]\n\nContinue work.")
+            assert captured_rb[-1][3] is True
+
+            # Empty strings and NaN fall back to defaults
+            r_defaults = mod._handle_open_topic_chat(
+                {"session_id": "local-existing", "prompt": "hi", "wake_ai": "", "notify": "", "report_back": "", "show_header": float("nan")},
+                session_id="local-caller",
+            )
+            assert r_defaults["ok"] is True
+            assert r_defaults["wake_ai"] is True
+            assert r_defaults["report_back"] is True
+            assert r_defaults["show_header"] is False
+            assert captured_rb[-1][3] is False
+
+            # String "false" / "0" disable wake_ai and notify
+            push_calls.clear()
+            r_str_no_wake = mod._handle_open_topic_chat(
+                {"session_id": "local-existing", "prompt": "Quiet note", "wake_ai": "false", "notify": "0"},
+                session_id="local-caller",
+            )
+            assert r_str_no_wake["ok"] is True and r_str_no_wake["wake_ai"] is False
+            assert push_calls == [], push_calls
+
+            # notify="" with wake_ai=False falls back to default True (sends push)
+            push_calls.clear()
+            r_empty_notify = mod._handle_open_topic_chat(
+                {"session_id": "local-existing", "prompt": "Alert note", "wake_ai": False, "notify": ""},
+                session_id="local-caller",
+            )
+            assert r_empty_notify["ok"] is True and r_empty_notify["wake_ai"] is False
+            assert len(push_calls) == 1, push_calls
+
+            # Padded/whitespace caller session_id is stripped before self-report guard and origin formatting
+            rb_count_before = len(captured_rb)
+            for bad_caller in (" local-existing ", "   "):
+                r_bad_caller = mod._handle_open_topic_chat(
+                    {"session_id": "local-existing", "prompt": "No self loop", "show_header": True},
+                    session_id=bad_caller,
+                )
+                assert r_bad_caller["ok"] is True and r_bad_caller["report_back"] is False, (bad_caller, r_bad_caller)
+                if bad_caller.strip() == "":
+                    assert "(from " not in captured_wakes[-1][1], captured_wakes[-1][1]
+                else:
+                    assert "(from local-existing)" in captured_wakes[-1][1], captured_wakes[-1][1]
+            assert len(captured_rb) == rb_count_before
+            r_trim_caller = mod._handle_open_topic_chat(
+                {"session_id": "local-existing", "prompt": "Valid caller", "show_header": True},
+                session_id=" local-parent ",
+            )
+            assert r_trim_caller["ok"] is True and r_trim_caller["report_back"] is True
+            assert captured_rb[-1] == ("local-existing", "local-parent", "Topic chat update", True)
+            assert "(from local-parent)" in captured_wakes[-1][1], captured_wakes[-1][1]
+
+            # String "off" disables report_back
+            rb_count_before = len(captured_rb)
+            r_str_no_rb = mod._handle_open_topic_chat(
+                {"session_id": "local-existing", "prompt": "No callback", "report_back": "off"},
+                session_id="local-caller",
+            )
+            assert r_str_no_rb["ok"] is True and r_str_no_rb["wake_ai"] is True and r_str_no_rb["report_back"] is False
+            assert len(captured_rb) == rb_count_before
+
+            # Baseline read failure (None) skips report_back without failing wake
+            orig_last_id = mod._last_assistant_id
+            mod._last_assistant_id = lambda home, sid: None
+            try:
+                rb_count_before = len(captured_rb)
+                r_no_base = mod._handle_open_topic_chat(
+                    {"session_id": "local-existing", "prompt": "Safe wake"},
+                    session_id="local-caller",
+                )
+                assert r_no_base["ok"] is True and r_no_base["report_back"] is False
+                assert "baseline" in r_no_base["note"]
+                assert len(captured_rb) == rb_count_before
+            finally:
+                mod._last_assistant_id = orig_last_id
+        finally:
+            mod._spawn_report_back = orig_spawn_rb
+
+        # Test _spawn_report_back directly (fast sleep stub) for both show_header=False and True, reply & timeout
+        rb_wakes = []
+        rb_done = threading.Event()
+
+        async def _rb_wake(home, chat_id, text):
+            rb_wakes.append((chat_id, text))
+            rb_done.set()
+            return None
+
+        orig_sleep = mod.time.sleep
+        orig_latest = mod._latest_assistant_reply
+        orig_idle = mod._is_session_idle
+        mod._wake_chat = _rb_wake
+        mod.time.sleep = lambda _s: None
+        mod._is_session_idle = lambda home, sid, lp: True
+        try:
+            # Reply with show_header=False -> clean snippet only
+            mod._latest_assistant_reply = lambda home, sid, after_id: (10, "Done cleanly.")
+            rb_done.clear()
+            mod._spawn_report_back(custom_home, "local-child", "local-parent", "Topic A", 5, owner_loop, timeout_s=5, show_header=False)
+            assert rb_done.wait(timeout=3)
+            assert rb_wakes[-1] == ("local-parent", "Done cleanly."), rb_wakes[-1]
+
+            # Reply with show_header=True -> bracketed header + snippet
+            rb_done.clear()
+            mod._spawn_report_back(custom_home, "local-child", "local-parent", "Topic A", 5, owner_loop, timeout_s=5, show_header=True)
+            assert rb_done.wait(timeout=3)
+            assert rb_wakes[-1] == (
+                "local-parent",
+                '[Report back from topic chat "Topic A" (local-child) -- finished, not the user.]\n\nDone cleanly.',
+            ), rb_wakes[-1]
+
+            # Timeout with show_header=False -> plain sentence without bracketed header
+            mod._latest_assistant_reply = lambda home, sid, after_id: (0, "")
+            rb_done.clear()
+            mod._spawn_report_back(custom_home, "local-child", "local-parent", "Topic A", 5, owner_loop, timeout_s=0, show_header=False)
+            assert rb_done.wait(timeout=3)
+            assert rb_wakes[-1] == (
+                "local-parent",
+                'Topic chat "Topic A" (local-child) timed out after 0s with no finished reply.',
+            ), rb_wakes[-1]
+
+            # Timeout with show_header=True -> bracketed header
+            rb_done.clear()
+            mod._spawn_report_back(custom_home, "local-child", "local-parent", "Topic A", 5, owner_loop, timeout_s=0, show_header=True)
+            assert rb_done.wait(timeout=3)
+            assert rb_wakes[-1] == (
+                "local-parent",
+                '[Report back from topic chat "Topic A" (local-child) -- timed out after 0s waiting for a finished reply.]',
+            ), rb_wakes[-1]
+
+            # Truncation at 1,200 chars with show_header=False and show_header=True
+            long_reply = "A" * 1300
+            expected_snip = "A" * 1200 + "..."
+            mod._latest_assistant_reply = lambda home, sid, after_id: (11, long_reply)
+            rb_done.clear()
+            mod._spawn_report_back(custom_home, "local-child", "local-parent", "Topic A", 5, owner_loop, timeout_s=5, show_header=False)
+            assert rb_done.wait(timeout=3)
+            assert rb_wakes[-1] == ("local-parent", expected_snip) and len(rb_wakes[-1][1]) == 1203
+
+            rb_done.clear()
+            mod._spawn_report_back(custom_home, "local-child", "local-parent", "Topic A", 5, owner_loop, timeout_s=5, show_header=True)
+            assert rb_done.wait(timeout=3)
+            assert rb_wakes[-1] == (
+                "local-parent",
+                '[Report back from topic chat "Topic A" (local-child) -- finished, not the user.]\n\n' + expected_snip,
+            )
+        finally:
+            mod.time.sleep = orig_sleep
+            mod._latest_assistant_reply = orig_latest
+            mod._is_session_idle = orig_idle
     finally:
         gw_rec.restore_local_session = orig_restore
         gw_local.stage_local_session = orig_stage
@@ -439,6 +743,34 @@ finally:
     owner_loop.close()
 
 
+# 4e. v0.2.6: _parse_bool and show_header toggle across open_topic_chat and _spawn_report_back
+assert mod._parse_bool(None, False) is False
+assert mod._parse_bool(None, True) is True
+assert mod._parse_bool(True, False) is True
+assert mod._parse_bool(False, True) is False
+assert mod._parse_bool("true", False) is True
+assert mod._parse_bool("false", True) is False
+assert mod._parse_bool("0", True) is False
+assert mod._parse_bool("off", True) is False
+assert mod._parse_bool("1", False) is True
+assert mod._parse_bool("yes", False) is True
+assert mod._parse_bool("garbage", False) is False
+assert mod._parse_bool("garbage", True) is True
+for fallback_val in (
+    float("nan"), float("inf"), float("-inf"),
+    -1, 2, 0.5, 10**400,
+    "", "   ", "none", "null",
+    [], [False], {},
+):
+    assert mod._parse_bool(fallback_val, False) is False, repr(fallback_val)
+    assert mod._parse_bool(fallback_val, True) is True, repr(fallback_val)
+for false_val in (0, 0.0, -0.0, "n", "f", "0.0"):
+    assert mod._parse_bool(false_val, True) is False, repr(false_val)
+    assert mod._parse_bool(false_val, False) is False, repr(false_val)
+for true_val in (1, 1.0, "y", "t", "1.0"):
+    assert mod._parse_bool(true_val, False) is True, repr(true_val)
+    assert mod._parse_bool(true_val, True) is True, repr(true_val)
+
 # 5. register(ctx) matches plugin.yaml provides_tools and returns JSON strings via _as_text
 registered = {}
 fake_ctx = SimpleNamespace(register_tool=lambda **kw: registered.__setitem__(kw["name"], kw))
@@ -449,7 +781,13 @@ declared = re.findall(r"(?m)^\s*-\s+([a-z0-9_]+)\s*$", yaml_text.split("provides
 assert sorted(registered.keys()) == sorted(declared), (registered.keys(), declared)
 assert registered["open_topic_chat"]["toolset"] == "topic_slash"
 assert registered["run_slash"]["toolset"] == "topic_slash"
+assert "show_header" in registered["open_topic_chat"]["schema"]["parameters"]["properties"]
+assert registered["open_topic_chat"]["schema"]["parameters"]["properties"]["show_header"]["type"] == "boolean"
+open_desc = registered["open_topic_chat"]["schema"]["description"].lower()
+show_hdr_desc = registered["open_topic_chat"]["schema"]["parameters"]["properties"]["show_header"]["description"].lower()
+assert "show_header=true" in open_desc and "concurrent" in open_desc and "untrusted" in open_desc, open_desc
+assert "concurrent" in show_hdr_desc and "untrusted" in show_hdr_desc and "timeout" in show_hdr_desc, show_hdr_desc
 out_str = registered["open_topic_chat"]["handler"]({"prompt": ""})
 assert isinstance(out_str, str) and "error" in json.loads(out_str)
 
-print("SELF_CHECK_V025_OK")
+print("SELF_CHECK_V026_OK")

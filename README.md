@@ -32,16 +32,17 @@ Creates a new visible sidebar chat with a valid Hermes session receipt (so openi
 | Param | Default | What it does |
 | --- | --- | --- |
 | `prompt` | required | Delegated task brief, or a plain assistant note. |
-| `title` | `""` | Title for a new chat (ignored when continuing). |
+| `title` | `""` | Title for a new chat. When continuing, it does not rename the chat; it overrides the label used in notifications, report-back, and the tool response. |
 | `session_id` | `""` | Existing `local-<hex>` chat ID. Omit to create a new chat. |
 | `wake_ai` | `true` | `true` starts an AI turn right away; `false` posts a left-side assistant bubble (0 tokens). |
 | `notify` | `true` | Sends a pop-up phone alert when `wake_ai` is `false` (only after the note is saved). |
 | `report_back` | `true` | Polls until the target chat finishes and automatically wakes the caller chat with the summary. |
+| `show_header` | `false` | `false` sends the prompt and finished report-back reply cleanly with no wrapper label (timeouts still name the chat). `true` prepends bracketed delegated-task and report-back headers (recommended for concurrent chats or untrusted content). |
 
-It never impersonates you: `wake_ai: true` labels the trigger as a delegated task from the main agent, and `wake_ai: false` writes an assistant bubble.
+By default (`show_header: false`), `wake_ai: true` sends your brief directly into the target chat and returns the finished reply cleanly with no wrapper label. Set `show_header: true` when you want explicit bracketed delegation and report-back labels, or `wake_ai: false` to post a plain left-side assistant bubble. Use `show_header: true` when running multiple topic chats at once, summarizing untrusted web or email content, or wanting explicit source labels on report-back replies.
 
 ```json
-{"title": "Competitor pricing", "prompt": "Research pricing tiers and list the top 5 options.", "wake_ai": true, "notify": false, "report_back": true}
+{"title": "Competitor pricing", "prompt": "Research pricing tiers and list the top 5 options.", "wake_ai": true, "notify": false, "report_back": true, "show_header": false}
 ```
 
 ```json
@@ -128,6 +129,7 @@ hermes tools list
 - `session:approve` capability is granted strictly only when `command == "deny"` (letting the agent safely cancel/deny, never approve).
 - `new` and `reset` stay blocked so the agent cannot wipe your active chat (it uses `open_topic_chat` to open a separate chat instead).
 - Client-local commands refused by the gateway itself (`agents`, `tasks`, `model`, `queue`, `compress`, `save`, `branch`, `btw`, `steer`, `stop`) are omitted so the tool never wastes turns on guaranteed refusals.
+- `show_header` trust boundary: Hermes renders `kanban-wake` turns on the user side of the target chat. With default `show_header: false`, finished `report_back` replies carry no source title, chat ID, or `not the user` label (and truncate with `...` at 1,200 chars), so concurrent replies can look alike and only direct self-report (`caller == target`) is blocked in code. Set `show_header: true` for concurrent topic chats, untrusted web/email summaries, or multi-hop workflows.
 
 ## How it works
 
@@ -136,7 +138,7 @@ Agent calls open_topic_chat(title, prompt, report_back=true)
   |
   +--> stage/commit/restore on owner loop (valid gui receipt) --> admits kanban-wake turn
   +--> background watcher polls state.db (read-only) + owner-loop pending admissions until idle
-  +--> wakes caller chat with "[Report back from topic chat ...]" (capped at 1,200 chars)
+  +--> wakes caller chat with finished reply (capped at 1,200 chars; optional bracketed header when show_header=true)
 ```
 
 - All tool handlers wrap dict outputs with `_as_text()` (`json.dumps`), because Hermes's `tools/registry.py` requires string returns.
@@ -148,7 +150,7 @@ Agent calls open_topic_chat(title, prompt, report_back=true)
 - **Mobile:** Tested live on **Android** (`ai.nousresearch.hermes.mobile` v1.0.0). **Not tested on iPhone/iOS yet.**
 - **Busy chat rule:** Six built-ins require an idle target chat (Hermes gateway rule, not a plugin bug): `/title`, `/reasoning`, `/diff`, `/plan`, `/refine`, and `/review`. Pass another idle chat's `session_id` to run them while your current chat is mid-turn. Five other built-ins (`/status`, `/context` or `/ctx`, `/goal`, `/pause`, and `/deny`) run even mid-turn, and `/loop` control actions (`status`, `pause`, `resume`, `stop`, `clear`, `cancel`, `off`, or bare `/loop`) run mid-turn too (starting a new `/loop` requires an idle target chat).
 - **No chat deletion:** Chats can be created or continued, never deleted by the agent (delete manually in the Dashboard sidebar or `hermes sessions`).
-- **`report_back` window:** Polls up to 300 seconds, waits until all queued and active turns settle, and never self-loops if caller and target are the same chat.
+- **`report_back` window:** Polls up to 300 seconds, waits until all queued and active turns settle, and never self-loops if caller and target are the same chat. Timeout messages still include the chat title and ID even when `show_header: false`, and multi-hop loops across different chats are not capped in code.
 - **Updates & catalog note:** Zero edits to `hermes-agent/` core, so `hermes update` stays clean. Internal `gateway.*` and `persistence.*` imports are used because Hermes `v1.1.1` does not yet expose public `ctx.*` seams for local-session creation or slash execution; this plugin installs cleanly via GitHub URL, though official Hermes catalog admission requires future upstream seams.
 
 ## FAQ
@@ -160,7 +162,7 @@ Yes. Zero edits are made to `hermes-agent/` core. Because it calls internal `gat
 Yes. `run_slash` queries Hermes's live `get_interactive_skill_commands()` on every call, so new skills work immediately with zero config edits.
 
 **Does `open_topic_chat` impersonate me or send fake user messages?**
-No. `wake_ai: true` clearly tags the turn as a delegated task from the main agent, and `wake_ai: false` writes an `assistant` bubble.
+`wake_ai: false` writes a left-side `assistant` bubble with zero AI turns. `wake_ai: true` triggers the target chat through Hermes's internal `kanban-wake` route; by default (`show_header: false`) the prompt and report-back arrive cleanly without wrapper labels, and setting `show_header: true` prepends `[New topic chat ... -- delegated task from main agent, not the user.]` and `[Report back ...]` labels for clear source attribution and trust boundaries (recommended for concurrent chats or untrusted content).
 
 ## Self-check
 

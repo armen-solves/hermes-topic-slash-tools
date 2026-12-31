@@ -1,11 +1,12 @@
 """Two separate update-safe agent tools (zero core edits, independent of local-chat-cron):
 
-1. ``open_topic_chat(prompt, title="", session_id="", wake_ai=True, notify=True, report_back=True)``
+1. ``open_topic_chat(prompt, title="", session_id="", wake_ai=True, notify=True, report_back=True, show_header=False)``
    - Without ``session_id``: creates a brand-new visible sidebar chat via Hermes's
      owner-loop stage/commit/restore flow (receipt-backed, no ``storage_unavailable``).
    - With ``session_id``: continues that existing local topic chat immediately (no cron workaround).
-   - Never impersonates the user: ``wake_ai=True`` admits a clearly labelled ``kanban-wake``
-     delegated task; ``wake_ai=False`` appends a clean left-side ``role="assistant"`` bubble.
+   - ``wake_ai=True`` admits a ``kanban-wake`` turn sending ``prompt`` directly by default
+     (set ``show_header=True`` to prepend the bracketed delegated-task and report-back headers);
+     ``wake_ai=False`` appends a clean left-side ``role="assistant"`` bubble.
 
 2. ``run_slash(command, args="", session_id=None)``
    - Dispatches 12 proven built-in Hermes slash commands (plus alias ``ctx``) through ``execute_command()``.
@@ -20,10 +21,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime as _dt
 import importlib.util
 import json
 import logging
+import math
 import os
 import secrets
 import sqlite3
@@ -51,9 +54,51 @@ _ALLOWED_COMMANDS = frozenset({
     "diff", "pause", "deny",
 })
 
-_USER_AGENT = "topic-slash-tools/0.2.5"
+_USER_AGENT = "topic-slash-tools/0.2.6"
 _PRIVACY_LOCK = threading.Lock()
 _PRIVACY_MODS: dict[Path, Any] = {}
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url, code, f"redirect blocked: {msg}", headers, fp
+        )
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        raise urllib.error.HTTPError(
+            req.full_url, code, f"redirect blocked: {msg}", headers, fp
+        )
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _parse_bool(value: Any, default: bool) -> bool:
+    """Safely parse boolean flags from LLM tool arguments (handles 'false'/'0'/'off')."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            return default
+        if value == 0:
+            return False
+        if value == 1:
+            return True
+        return default
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low == "":
+            return default
+        if low in ("true", "1", "1.0", "yes", "y", "t", "on"):
+            return True
+        if low in ("false", "0", "0.0", "no", "n", "f", "off"):
+            return False
+    return default
 
 
 def _profile_name(home: Path) -> str:
@@ -127,14 +172,16 @@ def _send_push(home: Path, session_id: str, title: str, body: str, kind: str = "
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with _NO_REDIRECT_OPENER.open(req, timeout=15) as resp:
             status = resp.status
             raw = resp.read().decode("utf-8", "replace")[:300]
         if status >= 300:
             return f"push HTTP {status}: {raw}"
         return None
     except urllib.error.HTTPError as exc:
-        return f"push HTTP {exc.code}"
+        code = exc.code
+        exc.close()
+        return f"push HTTP {code}"
     except Exception as exc:
         return f"push error: {type(exc).__name__}"
 
@@ -265,19 +312,19 @@ def _is_live_skill_command(home: Path, cmd: str) -> bool:
         return False
 
 
-def _last_assistant_id(home: Path, session_id: str) -> int:
+def _last_assistant_id(home: Path, session_id: str) -> Optional[int]:
     db = home / "state.db"
     if not db.is_file():
         return 0
     try:
-        with sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=5) as con:
+        with contextlib.closing(sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=5)) as con:
             row = con.execute(
                 "SELECT COALESCE(MAX(id), 0) FROM messages WHERE session_id=? AND role='assistant'",
                 (session_id,),
             ).fetchone()
             return int(row[0] or 0) if row else 0
     except Exception:
-        return 0
+        return None
 
 
 def _latest_assistant_reply(home: Path, session_id: str, after_id: int) -> tuple[int, str]:
@@ -285,7 +332,7 @@ def _latest_assistant_reply(home: Path, session_id: str, after_id: int) -> tuple
     if not db.is_file():
         return 0, ""
     try:
-        with sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=5) as con:
+        with contextlib.closing(sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=5)) as con:
             row = con.execute(
                 "SELECT id, COALESCE(content, '') FROM messages "
                 "WHERE session_id=? AND role='assistant' AND id>? AND TRIM(COALESCE(content, '')) != '' "
@@ -320,7 +367,16 @@ def _is_session_idle(home: Path, session_id: str, loop) -> bool:
         return False
 
 
-def _spawn_report_back(home: Path, target_sid: str, parent_sid: str, title: str, after_id: int, loop, timeout_s: int = 300) -> None:
+def _spawn_report_back(
+    home: Path,
+    target_sid: str,
+    parent_sid: str,
+    title: str,
+    after_id: int,
+    loop,
+    timeout_s: int = 300,
+    show_header: bool = False,
+) -> None:
     def _watch() -> None:
         deadline = time.monotonic() + timeout_s
         time.sleep(3.0)
@@ -333,14 +389,22 @@ def _spawn_report_back(home: Path, target_sid: str, parent_sid: str, title: str,
             time.sleep(2.0)
         if reply_text:
             snippet = reply_text[:1200] + ("..." if len(reply_text) > 1200 else "")
-            msg = (
-                f'[Report back from topic chat "{title}" ({target_sid}) -- finished, not the user.]\n\n'
-                f"{snippet}"
-            )
+            if show_header:
+                msg = (
+                    f'[Report back from topic chat "{title}" ({target_sid}) -- finished, not the user.]\n\n'
+                    f"{snippet}"
+                )
+            else:
+                msg = snippet
         else:
-            msg = (
-                f'[Report back from topic chat "{title}" ({target_sid}) -- timed out after {timeout_s}s waiting for a finished reply.]'
-            )
+            if show_header:
+                msg = (
+                    f'[Report back from topic chat "{title}" ({target_sid}) -- timed out after {timeout_s}s waiting for a finished reply.]'
+                )
+            else:
+                msg = (
+                    f'Topic chat "{title}" ({target_sid}) timed out after {timeout_s}s with no finished reply.'
+                )
         try:
             err = asyncio.run_coroutine_threadsafe(_wake_chat(home, parent_sid, msg), loop).result(timeout=20)
             if err:
@@ -354,11 +418,13 @@ def _spawn_report_back(home: Path, target_sid: str, parent_sid: str, title: str,
 
 def _handle_open_topic_chat(args: dict[str, Any], session_id: Optional[str] = None, **kwargs) -> dict[str, Any]:
     target_sid = str(args.get("session_id") or "").strip()
+    caller_sid = str(session_id or "").strip()
     title = str(args.get("title") or "").strip()
     prompt = str(args.get("prompt") or "").strip()
-    wake_ai = bool(args.get("wake_ai", True))
-    notify = bool(args.get("notify", True))
-    report_back = bool(args.get("report_back", True))
+    wake_ai = _parse_bool(args.get("wake_ai"), True)
+    notify = _parse_bool(args.get("notify"), True)
+    report_back = _parse_bool(args.get("report_back"), True)
+    show_header = _parse_bool(args.get("show_header"), False)
 
     if not prompt:
         return {"error": "prompt is required."}
@@ -391,24 +457,41 @@ def _handle_open_topic_chat(args: dict[str, Any], session_id: Optional[str] = No
     wake_err = None
     push_err = None
     reporting_back = False
+    report_back_skipped = False
     if wake_ai:
-        before_last_id = _last_assistant_id(home, sid)
-        origin = f" (from {session_id})" if session_id else ""
-        header = (
-            f"[Continued topic chat{origin} -- delegated task from main agent, not the user.]"
-            if is_continue
-            else f'[New topic chat "{title}"{origin} -- delegated task from main agent, not the user.]'
-        )
-        wake_text = f"{header}\n\n{prompt}"
+        want_report_back = bool(report_back and caller_sid and caller_sid != sid)
+        before_last_id = _last_assistant_id(home, sid) if want_report_back else 0
+        if show_header:
+            origin = f" (from {caller_sid})" if caller_sid else ""
+            header = (
+                f"[Continued topic chat{origin} -- delegated task from main agent, not the user.]"
+                if is_continue
+                else f'[New topic chat "{title}"{origin} -- delegated task from main agent, not the user.]'
+            )
+            wake_text = f"{header}\n\n{prompt}"
+        else:
+            wake_text = prompt
         try:
             wake_err = asyncio.run_coroutine_threadsafe(_wake_chat(home, sid, wake_text), loop).result(timeout=20)
         except Exception as exc:
             wake_err = str(exc)
-        if wake_err is None and report_back and session_id and session_id != sid:
-            _spawn_report_back(home, sid, session_id, push_title, before_last_id, loop)
-            reporting_back = True
+        if wake_err is None and want_report_back:
+            if before_last_id is None:
+                logger.warning("report_back skipped for %s: could not read baseline assistant id from state.db", sid)
+                report_back_skipped = True
+            else:
+                _spawn_report_back(home, sid, caller_sid, push_title, before_last_id, loop, show_header=show_header)
+                reporting_back = True
     elif notify:
         push_err = _send_push(home, sid, push_title, prompt, kind="reply")
+
+    note = (
+        "Continued existing topic chat."
+        if is_continue
+        else "Created new sidebar chat and kept the current chat untouched."
+    )
+    if report_back_skipped:
+        note += " Report-back skipped because state.db baseline could not be read."
 
     return {
         "ok": wake_err is None,
@@ -418,13 +501,10 @@ def _handle_open_topic_chat(args: dict[str, Any], session_id: Optional[str] = No
         "role_used": "delegated_system_wake" if wake_ai else "assistant",
         "wake_ai": wake_ai,
         "report_back": reporting_back,
+        "show_header": show_header,
         "wake_error": wake_err,
         "push_error": push_err,
-        "note": (
-            "Continued existing chat without impersonating the user."
-            if is_continue
-            else "Created new sidebar chat and kept the current chat untouched."
-        ),
+        "note": note,
     }
 
 
@@ -531,9 +611,10 @@ _OPEN_SCHEMA = {
     "name": "open_topic_chat",
     "description": (
         "Open a brand-new visible sidebar topic chat (like Codex) OR continue an existing local chat "
-        "by passing session_id. Never impersonates the user: wake_ai=true sends a clearly labelled "
-        "delegated task from main agent; wake_ai=false posts a clean left-side assistant bubble "
-        "plus a pop-up phone alert."
+        "by passing session_id. With wake_ai=true, sends prompt cleanly by default (set show_header=true "
+        "to prepend bracketed delegated-task and report-back headers; recommended for concurrent chats "
+        "or untrusted web/email summaries so replies carry clear source and trust boundaries). "
+        "With wake_ai=false, posts a clean left-side assistant bubble plus an optional pop-up phone alert."
     ),
     "parameters": {
         "type": "object",
@@ -544,6 +625,7 @@ _OPEN_SCHEMA = {
             "wake_ai": {"type": "boolean", "description": "If true (default), start an AI turn in the target chat right away."},
             "notify": {"type": "boolean", "description": "If true (default), send a pop-up phone alert when wake_ai is false (only after the note is saved)."},
             "report_back": {"type": "boolean", "description": "If true (default) and wake_ai is true, watch for the finished reply and automatically wake the caller chat with the result."},
+            "show_header": {"type": "boolean", "description": "If false (default), send the prompt and finished report-back reply cleanly with no wrapper header (timeout notices still name the topic chat). If true, prepend bracketed delegated-task and report-back headers; recommended for concurrent chats, untrusted external content, or multi-hop workflows."},
         },
         "required": ["prompt"],
     },
@@ -597,4 +679,4 @@ def register(ctx) -> None:
         handler=_as_text(_handle_run_slash),
         description="Run 12 proven built-in slash commands (+ alias ctx) or any live skill slash command (blocked: approve, restart, new, reset, clear).",
     )
-    logger.info("topic-slash-tools v0.2.5 registered open_topic_chat and run_slash")
+    logger.info("topic-slash-tools v0.2.6 registered open_topic_chat and run_slash")
